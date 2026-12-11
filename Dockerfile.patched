@@ -1,0 +1,173 @@
+# =============================================================================
+# 多阶段源码修复版 Dockerfile（针对 emcd39/handbrake-rk3588 commit 76929b94a）
+# 修复以下 3 个 RK3588 底层 Bug 并重新编译 HandBrakeCLI：
+#   1. libhb/encavcodec.c : rc_mode "cqp" -> "CQP"（修复 -q 恒定质量崩 exit 3）
+#   2. libhb/common.c     : DRM_PRIME 管线固定 8-bit NV12（让 RGA2 直接完成
+#                           10-bit NV15 -> NV12，修复 4K 10-bit RGA blit -12）
+#   3. libhb/decavcodec.c : RKMPP 硬解设置 extra_hw_frames=30 + EAGAIN 重试不丢包
+#                           （修复长视频硬解 1353 帧后丢掉 92% 画面）
+# 最终镜像只拷贝新编译出的 HandBrakeCLI 与运行时库，体积与原版一致。
+# =============================================================================
+
+ARG USE_CN_MIRROR=1
+# 可选 GitHub 加速前缀（例如 https://gh-proxy.com/ ），留空则直连 GitHub
+ARG GH_PROXY=""
+ARG HANDBRAKE_COMMIT=76929b94a
+
+# -----------------------------------------------------------------------------
+# Stage 1: 编译修复版 HandBrakeCLI（复用基础镜像里已装好的绝大部分 -dev 依赖）
+# -----------------------------------------------------------------------------
+FROM emcd39/handbrake-rk3588:latest AS builder
+
+ARG USE_CN_MIRROR
+ARG GH_PROXY
+ARG HANDBRAKE_COMMIT
+
+RUN set -eux; \
+    if [ "$USE_CN_MIRROR" = "1" ]; then \
+        if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+            cp /etc/apt/sources.list.d/ubuntu.sources /tmp/ubuntu.sources.bak; \
+            sed -i 's|ports.ubuntu.com/ubuntu-ports|mirrors.aliyun.com/ubuntu-ports|g' /etc/apt/sources.list.d/ubuntu.sources; \
+        elif [ -f /etc/apt/sources.list ]; then \
+            cp /etc/apt/sources.list /tmp/sources.list.bak; \
+            sed -i 's|ports.ubuntu.com/ubuntu-ports|mirrors.aliyun.com/ubuntu-ports|g' /etc/apt/sources.list; \
+        fi; \
+    fi; \
+    apt-get update || ( \
+        [ -f /tmp/ubuntu.sources.bak ] && cp /tmp/ubuntu.sources.bak /etc/apt/sources.list.d/ubuntu.sources || true; \
+        [ -f /tmp/sources.list.bak ] && cp /tmp/sources.list.bak /etc/apt/sources.list || true; \
+        apt-get update \
+    ); \
+    rm -f /tmp/ubuntu.sources.bak /tmp/sources.list.bak; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential \
+        nasm \
+        cmake \
+        autoconf \
+        automake \
+        libtool \
+        libtool-bin \
+        zlib1g-dev \
+        xz-utils \
+        patch; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# 1a. 编译安装 RKMPP 头文件及共享库（先清理基础镜像中预置的同名文件，避免冲突；拆层以便缓存）
+RUN set -eux; \
+    rm -f /usr/local/lib/librockchip_mpp.so* /usr/local/lib/librockchip_vpu.so*; \
+    git clone --depth 1 "${GH_PROXY}https://github.com/emcd39/mpp.git" /src/mpp; \
+    mkdir -p /src/mpp/build; \
+    cd /src/mpp/build; \
+    cmake .. -DCMAKE_INSTALL_PREFIX=/usr/local; \
+    make -j"$(nproc)"; \
+    make install; \
+    ldconfig
+
+# 1b. 编译安装 RKRGA 头文件及共享库（先删除基础镜像中的非符号链接 librga.so*，否则 meson install 会报 already exists and is not a symlink）
+RUN set -eux; \
+    rm -f /usr/local/lib/librga.so*; \
+    git clone --depth 1 --branch jellyfin-rga "${GH_PROXY}https://github.com/emcd39/rga.git" /src/rga; \
+    cd /src/rga; \
+    meson setup rkrga_build \
+        --prefix=/usr/local \
+        --libdir=lib \
+        --buildtype=release \
+        --default-library=shared \
+        -Dcpp_args=-fpermissive \
+        -Dlibdrm=false \
+        -Dlibrga_demo=false; \
+    ninja -C rkrga_build; \
+    ninja -C rkrga_build install; \
+    ldconfig
+
+# 2. 拉取 emcd39/handbrake-rk3588 指定提交源码
+# 注：git fetch --depth 1 origin <短SHA> 不被 GitHub 支持，改为浅克隆 master 后再 checkout
+RUN set -eux; \
+    git clone --depth 20 --branch master "${GH_PROXY}https://github.com/emcd39/handbrake-rk3588.git" /src/handbrake; \
+    cd /src/handbrake; \
+    git checkout "${HANDBRAKE_COMMIT}" || (git fetch --depth 100 origin master && git checkout "${HANDBRAKE_COMMIT}"); \
+    if [ -n "${GH_PROXY}" ]; then \
+        sed -i "s|https://github.com/|${GH_PROXY}https://github.com/|g" contrib/*/module.defs make/include/contrib.defs || true; \
+    fi
+
+# 3. 应用 RKMPP 精准 Bug 修复补丁
+COPY rkmpp-patch/apply_rkmpp_fixes.py /src/apply_rkmpp_fixes.py
+RUN python3 /src/apply_rkmpp_fixes.py /src/handbrake
+
+# 4. 仅编译 HandBrakeCLI（不编 GTK GUI，大幅缩短构建耗时）
+RUN set -eux; \
+    cd /src/handbrake; \
+    export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/lib/pkgconfig:${PKG_CONFIG_PATH:-}; \
+    ./configure --enable-gtk --enable-rkmpp --disable-nvenc --disable-nvdec --force; \
+    cd build; \
+    make -j"$(nproc)" cli.build; \
+    CLI_BIN=""; \
+    for c in HandBrakeCLI cli/HandBrakeCLI test/HandBrakeCLI gtk/src/HandBrakeCLI; do \
+        if [ -f "$c" ]; then CLI_BIN="$c"; break; fi; \
+    done; \
+    if [ -z "$CLI_BIN" ]; then \
+        CLI_BIN="$(find . -maxdepth 4 -type f -name HandBrakeCLI | head -n 1)"; \
+    fi; \
+    test -n "$CLI_BIN"; \
+    cp "$CLI_BIN" /out_HandBrakeCLI; \
+    chmod 0755 /out_HandBrakeCLI; \
+    mkdir -p /out_lib; \
+    cp -a /usr/local/lib/librockchip_mpp.so* /usr/local/lib/librga.so* /out_lib/; \
+    ldd /out_HandBrakeCLI || true
+
+# -----------------------------------------------------------------------------
+# Stage 2: 轻量运行时镜像（替换修好的 HandBrakeCLI + 装入 Web 控制面板）
+# -----------------------------------------------------------------------------
+FROM emcd39/handbrake-rk3588:latest
+
+ARG USE_CN_MIRROR
+
+RUN rm -f /usr/local/lib/librockchip_mpp.so* /usr/local/lib/librga.so*
+COPY --from=builder /out_HandBrakeCLI /usr/local/bin/HandBrakeCLI
+COPY --from=builder /out_lib/ /usr/local/lib/
+
+RUN set -eux; \
+    ldconfig; \
+    if [ "$USE_CN_MIRROR" = "1" ]; then \
+        if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+            cp /etc/apt/sources.list.d/ubuntu.sources /tmp/ubuntu.sources.bak; \
+            sed -i 's|ports.ubuntu.com/ubuntu-ports|mirrors.aliyun.com/ubuntu-ports|g' /etc/apt/sources.list.d/ubuntu.sources; \
+        elif [ -f /etc/apt/sources.list ]; then \
+            cp /etc/apt/sources.list /tmp/sources.list.bak; \
+            sed -i 's|ports.ubuntu.com/ubuntu-ports|mirrors.aliyun.com/ubuntu-ports|g' /etc/apt/sources.list; \
+        fi; \
+    fi; \
+    apt-get update || ( \
+        [ -f /tmp/ubuntu.sources.bak ] && cp /tmp/ubuntu.sources.bak /etc/apt/sources.list.d/ubuntu.sources || true; \
+        [ -f /tmp/sources.list.bak ] && cp /tmp/sources.list.bak /etc/apt/sources.list || true; \
+        apt-get update \
+    ); \
+    rm -f /tmp/ubuntu.sources.bak /tmp/sources.list.bak; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        ca-certificates; \
+    (python3 -m pip install --no-cache-dir --break-system-packages \
+        -i https://pypi.tuna.tsinghua.edu.cn/simple \
+        "fastapi>=0.110,<1.0" "uvicorn>=0.27,<1.0" \
+    || python3 -m pip install --no-cache-dir --break-system-packages \
+        "fastapi>=0.110,<1.0" "uvicorn>=0.27,<1.0"); \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY webui /opt/webui
+
+WORKDIR /opt/webui
+
+ENV LANG=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    WEBUI_PORT=5880 \
+    WEBUI_DATA_DIR=/config/webui \
+    ENABLE_NOVNC_GUI=0
+
+EXPOSE 5880
+
+CMD ["python3", "/opt/webui/run.py"]

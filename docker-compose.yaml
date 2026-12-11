@@ -1,0 +1,76 @@
+services:
+  handbrake-webui:
+    build:
+      context: .
+      # 方式 1（推荐）：使用自带源码修复补丁的 Dockerfile.patched（修复 RKMPP -q CQP、4K 10-bit RGA -12 与长视频硬解丢帧）
+      # 方式 2（快速构建）：若你的 BASE_IMAGE 本身已合入 RKMPP 修复补丁（例如你 fork 仓库编译的镜像），可改为 dockerfile: Dockerfile
+      dockerfile: Dockerfile.patched
+      args:
+        # 使用 dockerfile: Dockerfile 时可指定已打补丁的基础镜像：
+        # BASE_IMAGE: "ghcr.io/<your-github-username>/handbrake-rk3588:latest"
+        # 国内网络建议保持 1（阿里云 apt + 清华 PyPI）；海外网络可设为 0
+        USE_CN_MIRROR: "1"
+        # 编译 Dockerfile.patched 时如需 GitHub 加速可填前缀（如 https://ghfast.top/ ），直连留空
+        GH_PROXY: ""
+    image: handbrake-rk3588-webui:latest
+    container_name: handbrake-webui
+    init: true
+    restart: unless-stopped
+
+    # Web 面板端口（默认 5880）
+    ports:
+      - "5880:5880"
+      # 若开启 ENABLE_NOVNC_GUI=1，可取消下行注释以暴露原版远程桌面端口：
+      # - "5800:5800"
+
+    environment:
+      - TZ=Asia/Shanghai
+      # 输出文件与新建目录的归属 UID/GID（绿联 NAS 默认通常为 PUID=1000、PGID=10；其他 NAS 可在终端执行 id 查看）
+      - PUID=1000
+      - PGID=10
+      # 【重要】部署前请修改为你自己的登录密码（留空则不启用密码验证）
+      - WEBUI_PASSWORD=change_me_before_deploy
+      - WEBUI_PORT=5880
+      # 方式 A（推荐，适合 NAS 应用打包）：仅挂载一个共享根目录 /data，
+      # 首次打开网页时将自动弹窗引导你在 /data 内选择素材目录、默认输出目录与监控目录（后续可在「设置 → 目录管理」随时调整，无需重启容器）
+      - WEBUI_MOUNT_ROOT=/data
+      - WEBUI_BROWSE_ROOTS=/data
+      # 方式 B（传统三目录独立挂载）：若分别挂载 /storage、/watch、/output，请改为：
+      # - WEBUI_BROWSE_ROOTS=/storage,/watch,/output
+      # - WEBUI_DEFAULT_OUTPUT=/output
+      # - WEBUI_DEFAULT_WATCH=/watch
+      # 会话保持天数
+      - WEBUI_SESSION_DAYS=30
+      # 是否同时启动原镜像的 noVNC 远程桌面（0=仅启动轻量 Web 面板；1=同时保留 5800 远程桌面）
+      - ENABLE_NOVNC_GUI=0
+
+    # 请将左侧路径修改为你 NAS 上的实际目录
+    volumes:
+      - ./config:/config:rw
+      # 方式 A（推荐）：挂载一个 NAS 共享大目录到 /data，首次登录网页通过向导自由指定素材/输出/监控子目录
+      - /path/to/your/nas_media:/data:rw
+      # 方式 B（可选）：也可以传统方式分别挂载三个独立目录
+      # - /path/to/your/videos:/storage:rw
+      # - /path/to/your/watch:/watch:rw
+      # - /path/to/your/output:/output:rw
+      # RKMPP 识别 RK3588 芯片所需，请勿删除
+      - /sys/firmware/devicetree/base:/proc/device-tree:ro
+
+    # RK3588 硬件编解码设备直通（/dev/dma_heap 供 MPP/RGA 4K DMA-BUF 分配）
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/rga:/dev/rga
+      - /dev/mpp_service:/dev/mpp_service
+      - /dev/dma_heap:/dev/dma_heap
+
+    privileged: true
+    shm_size: "64m"
+    # 按需替换为宿主机 video / render 组 ID（可在 NAS 执行 getent group video render 查看）
+    group_add:
+      - "44"
+      - "107"
+    cap_add:
+      - CAP_SYS_PTRACE
+    security_opt:
+      - seccomp=unconfined
+      - label=disable

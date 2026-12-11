@@ -1,0 +1,1380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HandBrake WebUI</title>
+  <link rel="stylesheet" href="/static/style.css?v=1.4.0">
+</head>
+<body>
+<div id="app" v-cloak>
+
+  <!-- ===================================================================== -->
+  <!-- LOGIN SCREEN                                                          -->
+  <!-- ===================================================================== -->
+  <div class="login-screen" v-if="auth.ready && !auth.authenticated">
+    <form class="login-card" @submit.prevent="doLogin">
+      <div style="display:flex;align-items:center;justify-content:space-between">
+        <div style="display:flex;align-items:center;gap:10px">
+          <div class="brand-logo">HB</div>
+          <div>
+            <div class="brand-title">{{ t('app_title') }}</div>
+            <div class="brand-sub">RK3588 · RKMPP</div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" @click="toggleLang">{{ lang === 'zh' ? 'EN' : '中文' }}</button>
+          <button type="button" class="btn btn-sm" @click="toggleTheme">{{ theme === 'dark' ? '☀️' : '🌙' }}</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <label>{{ t('login_title') }}</label>
+        <input type="password" v-model="loginForm.password" :placeholder="t('password')" autofocus required>
+      </div>
+
+      <label class="check-inline">
+        <input type="checkbox" v-model="loginForm.remember">
+        {{ t('remember_me') }}
+      </label>
+
+      <div v-if="loginForm.error" style="color:var(--red);font-size:13px">{{ loginForm.error }}</div>
+
+      <button type="submit" class="btn btn-primary btn-lg" style="justify-content:center" :disabled="loginForm.busy">
+        {{ t('login') }}
+      </button>
+    </form>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MAIN APPLICATION SHELL                                                -->
+  <!-- ===================================================================== -->
+  <div class="app-shell" v-else-if="auth.ready && auth.authenticated">
+
+    <!-- SIDEBAR -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-logo">HB</div>
+        <div class="brand-text">
+          <div class="brand-title">
+            <span>{{ t('app_title_line1') }}</span>
+            <span class="brand-title-line2">{{ t('app_title_line2') }}</span>
+          </div>
+          <div class="brand-sub">RK3588 · RKMPP</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item" :class="{active: view==='new'}" @click="view='new'">
+          <span class="nav-left"><span class="nav-icon">＋</span>{{ t('nav_new') }}</span>
+        </button>
+        <button class="nav-item" :class="{active: view==='queue'}" @click="view='queue'">
+          <span class="nav-left"><span class="nav-icon">▶</span>{{ t('nav_queue') }}</span>
+          <span class="nav-badge" v-if="activeCount > 0">{{ activeCount }}</span>
+        </button>
+        <button class="nav-item" :class="{active: view==='history'}" @click="view='history'">
+          <span class="nav-left"><span class="nav-icon">☰</span>{{ t('nav_history') }}</span>
+        </button>
+        <button class="nav-item" :class="{active: view==='watch'}" @click="view='watch'">
+          <span class="nav-left"><span class="nav-icon">👁</span>{{ t('nav_watch') }}</span>
+        </button>
+        <button class="nav-item" :class="{active: view==='profiles'}" @click="view='profiles'">
+          <span class="nav-left"><span class="nav-icon">⚙</span>{{ t('nav_profiles') }}</span>
+        </button>
+        <button class="nav-item" :class="{active: view==='settings'}" @click="view='settings'">
+          <span class="nav-left"><span class="nav-icon">🔧</span>{{ t('nav_settings') }}</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="switch-row">
+          <button type="button" class="btn btn-sm" @click="toggleLang">
+            🌐 {{ lang === 'zh' ? 'English' : '中文' }}
+          </button>
+          <button type="button" class="btn btn-sm" @click="toggleTheme">
+            {{ theme === 'dark' ? '☀️ ' + t('theme_light') : '🌙 ' + t('theme_dark') }}
+          </button>
+        </div>
+        <button v-if="auth.enabled" type="button" class="btn btn-sm" style="justify-content:center" @click="doLogout">
+          {{ t('logout') }}
+        </button>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <div class="main-area">
+      <!-- TOPBAR -->
+      <header class="topbar">
+        <div class="topbar-title">
+          <span>{{ t('nav_' + view) }}</span>
+          <span v-if="state.queue.paused" class="badge badge-paused">{{ t('queue_paused') }}</span>
+        </div>
+
+        <div class="telemetry">
+          <span class="rkmpp-pill"
+                :class="!state.rkmpp.checked ? 'checking' : (state.rkmpp.available ? 'ok' : 'missing')"
+                :title="rkmppTooltip">
+            <span class="status-dot"></span>
+            <span v-if="!state.rkmpp.checked">{{ t('rkmpp_checking') }}</span>
+            <span v-else-if="state.rkmpp.available">⚡ {{ t('rkmpp_ready') }}</span>
+            <span v-else>⚠ {{ t('rkmpp_missing') }}</span>
+          </span>
+
+          <span class="metric-pill" v-if="state.system.cpu !== null && state.system.cpu !== undefined">
+            <span class="metric-label">{{ t('cpu') }}</span>
+            <span>{{ state.system.cpu }}%</span>
+          </span>
+          <span class="metric-pill" v-if="state.system.vpu && (state.system.vpu.dec !== null || state.system.vpu.enc !== null || state.system.vpu.rga !== null)">
+            <span class="metric-label">{{ t('vpu') }}</span>
+            <span>
+              <template v-if="state.system.vpu.dec !== null">{{ t('vpu_dec') }} {{ state.system.vpu.dec }}%</template>
+              <template v-if="state.system.vpu.dec !== null && state.system.vpu.enc !== null"> · </template>
+              <template v-if="state.system.vpu.enc !== null">{{ t('vpu_enc') }} {{ state.system.vpu.enc }}%</template>
+              <template v-if="(state.system.vpu.dec !== null || state.system.vpu.enc !== null) && state.system.vpu.rga !== null"> · </template>
+              <template v-if="state.system.vpu.rga !== null">{{ t('vpu_rga') }} {{ state.system.vpu.rga }}%</template>
+            </span>
+          </span>
+          <span class="metric-pill" v-if="state.system.memory">
+            <span class="metric-label">{{ t('memory') }}</span>
+            <span>{{ formatBytes(state.system.memory.used) }} / {{ formatBytes(state.system.memory.total) }} ({{ state.system.memory.percent }}%)</span>
+          </span>
+          <span class="metric-pill" v-if="state.system.temperature !== null && state.system.temperature !== undefined">
+            <span class="metric-label">{{ t('temperature') }}</span>
+            <span :style="{color: state.system.temperature >= 80 ? 'var(--red)' : 'inherit'}">{{ state.system.temperature }}°C</span>
+          </span>
+
+          <button type="button" class="btn btn-sm" @click="toggleTheme" :title="t('theme_mode')">
+            {{ theme === 'dark' ? '☀️ ' + t('theme_light') : '🌙 ' + t('theme_dark') }}
+          </button>
+        </div>
+      </header>
+
+      <div class="banner-warn" v-if="!auth.enabled">
+        ⚠️ {{ t('no_auth_warning') }}
+      </div>
+
+      <main class="content-scroll">
+
+        <!-- =============================================================== -->
+        <!-- 1. TASK QUEUE VIEW                                              -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'queue'">
+          <div class="card">
+            <div class="toolbar">
+              <div class="btn-row">
+                <button v-if="!state.queue.paused" class="btn btn-warn" @click="queueAction('pause')">
+                  ⏸ {{ t('pause_queue') }}
+                </button>
+                <button v-else class="btn btn-success" @click="queueAction('resume')">
+                  ▶ {{ t('resume_queue') }}
+                </button>
+                <button class="btn btn-primary" @click="view='new'">＋ {{ t('nav_new') }}</button>
+              </div>
+
+              <div class="btn-row">
+                <span class="muted" style="font-size:13px">{{ t('concurrency') }}:</span>
+                <select style="width:70px" :value="state.queue.max_concurrent"
+                        @change="queueAction('concurrency', {value: Number($event.target.value)})">
+                  <option :value="1">1</option>
+                  <option :value="2">2</option>
+                  <option :value="3">3</option>
+                  <option :value="4">4</option>
+                </select>
+                <button class="btn btn-danger" :disabled="!queuedJobs.length" @click="queueAction('clear')">
+                  {{ t('clear_queued') }}
+                </button>
+              </div>
+            </div>
+            <div v-if="state.queue.paused" class="hint" style="margin-top:8px;color:var(--amber)">
+              {{ t('queue_paused_hint') }}
+            </div>
+
+            <!-- Batch Overall Progress Bar -->
+            <div class="batch-bar" v-if="batchOverview">
+              <div class="batch-meta">
+                <div>
+                  <strong>{{ t('batch_overview') }}: {{ batchOverview.progress.toFixed(1) }}%</strong>
+                  <span class="muted" style="margin-left:10px">
+                    {{ t('batch_running_queued', { r: batchOverview.runningCount, q: batchOverview.queuedCount }) }}
+                  </span>
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap">
+                  <span v-if="batchOverview.estRemaining > 0">
+                    {{ t('batch_eta') }}: <strong>{{ formatDuration(batchOverview.estRemaining) }}</strong>
+                  </span>
+                  <span class="muted">{{ formatBytes(batchOverview.totalBytes) }}</span>
+                </div>
+              </div>
+              <div class="progress-wrap" style="margin:4px 0 0">
+                <div class="progress-fill" :class="{paused: state.queue.paused}"
+                     :style="{width: Math.min(100, Math.max(0, batchOverview.progress)) + '%'}"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Running Jobs -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">
+                {{ t('running_jobs') }}
+                <span class="badge badge-running">{{ runningJobs.length }}</span>
+              </h3>
+            </div>
+
+            <div class="empty-box" v-if="!runningJobs.length">{{ t('no_running') }}</div>
+
+            <div class="job-card" v-for="j in runningJobs" :key="j.id">
+              <div class="job-top">
+                <div>
+                  <div class="job-name">
+                    #{{ j.id }} · {{ basename(j.source) }}
+                    <span class="badge" :class="'badge-' + j.status" style="margin-left:6px">{{ t('st_' + j.status) }}</span>
+                    <span class="badge badge-purple" style="margin-left:4px">{{ j.profile_name || 'Custom' }}</span>
+                    <span class="badge badge-queued" v-if="j.origin && j.origin.startsWith('watch:')" style="margin-left:4px">
+                      {{ t('origin_watch') }}
+                    </span>
+                  </div>
+                  <div class="job-path" style="margin-top:3px">{{ j.source }}</div>
+                  <div class="job-path" v-if="j.output">→ {{ j.output }}</div>
+                </div>
+
+                <div class="btn-row">
+                  <button v-if="j.status === 'running'" class="btn btn-sm" @click="jobAction(j.id, 'pause')">⏸ {{ t('pause') }}</button>
+                  <button v-if="j.status === 'paused'" class="btn btn-sm btn-success" @click="jobAction(j.id, 'resume')">▶ {{ t('resume') }}</button>
+                  <button class="btn btn-sm" @click="openJobLog(j.id)">{{ t('log') }}</button>
+                  <button class="btn btn-sm" @click="openJobDetail(j.id)">{{ t('detail') }}</button>
+                  <button class="btn btn-sm btn-danger" @click="jobAction(j.id, 'cancel')">{{ t('cancel') }}</button>
+                </div>
+              </div>
+
+              <div class="progress-wrap">
+                <div class="progress-fill" :class="{paused: j.status === 'paused'}"
+                     :style="{width: Math.min(100, Math.max(0, j.progress || 0)) + '%'}"></div>
+              </div>
+
+              <div class="job-stats">
+                <div>
+                  <strong>{{ (j.progress || 0).toFixed(1) }}%</strong>
+                  <span v-if="j.phase === 'scanning'"> · {{ t('phase_scanning') }}</span>
+                  <span v-else-if="j.phase === 'muxing'"> · {{ t('phase_muxing') }}</span>
+                  <span v-else-if="j.phase"> · {{ t('pass') }} {{ j.phase }}</span>
+                </div>
+                <div style="display:flex;gap:16px;flex-wrap:wrap">
+                  <span v-if="j.fps">{{ t('fps') }}: <strong>{{ j.fps }}</strong> fps ({{ t('avg') }} {{ j.avg_fps || 0 }})</span>
+                  <span v-if="j.eta">{{ t('eta') }}: <strong>{{ formatDuration(j.eta) }}</strong></span>
+                  <span v-if="j.started_at">{{ t('elapsed') }}: {{ formatDuration((state.system.time || Date.now()/1000) - j.started_at) }}</span>
+                  <span v-if="j.src_size">{{ formatBytes(j.src_size) }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Queued Jobs -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">
+                {{ t('queued_jobs') }}
+                <span class="badge badge-queued">{{ queuedJobs.length }}</span>
+              </h3>
+            </div>
+
+            <div class="empty-box" v-if="!queuedJobs.length">{{ t('no_queued') }}</div>
+
+            <div class="table-wrap" v-else>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:60px">#</th>
+                    <th>{{ t('file') }}</th>
+                    <th style="width:150px">{{ t('profile') }}</th>
+                    <th style="width:100px">{{ t('size') }}</th>
+                    <th style="width:230px">{{ t('actions') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(j, idx) in queuedJobs" :key="j.id">
+                    <td class="mono">#{{ j.id }}</td>
+                    <td>
+                      <div style="font-weight:500">{{ basename(j.source) }}</div>
+                      <div class="mono muted">{{ j.source }}</div>
+                    </td>
+                    <td><span class="badge badge-purple">{{ j.profile_name || 'Custom' }}</span></td>
+                    <td class="mono">{{ formatBytes(j.src_size) }}</td>
+                    <td>
+                      <div class="btn-row">
+                        <button class="btn btn-sm" :disabled="idx === 0" @click="jobAction(j.id, 'top')" :title="t('move_top')">⤒</button>
+                        <button class="btn btn-sm" :disabled="idx === 0" @click="jobAction(j.id, 'up')" :title="t('move_up')">↑</button>
+                        <button class="btn btn-sm" :disabled="idx === queuedJobs.length - 1" @click="jobAction(j.id, 'down')" :title="t('move_down')">↓</button>
+                        <button class="btn btn-sm" @click="openJobDetail(j.id)">{{ t('detail') }}</button>
+                        <button class="btn btn-sm btn-danger" @click="jobAction(j.id, 'cancel')">{{ t('remove') }}</button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- 2. ADD JOBS VIEW                                                -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'new'" class="split-2">
+          <!-- Left: NAS File Browser -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">{{ t('file_browser') }}</h3>
+              <div class="btn-row">
+                <label class="check-inline">
+                  <input type="checkbox" v-model="browser.onlyVideos">
+                  {{ t('only_videos') }}
+                </label>
+                <label class="check-inline">
+                  <input type="checkbox" v-model="browser.hideTranscoded">
+                  {{ t('hide_transcoded') }}
+                </label>
+                <button class="btn btn-sm" @click="browseTo(browser.path)">{{ t('refresh') }}</button>
+              </div>
+            </div>
+
+            <div class="fs-breadcrumbs">
+              <span class="crumb" @click="browseTo('')">🏠 {{ t('roots') }}</span>
+              <template v-for="(c, i) in breadcrumbs" :key="c.path">
+                <span class="muted">/</span>
+                <span class="crumb" @click="browseTo(c.path)">{{ c.label }}</span>
+              </template>
+            </div>
+
+            <div class="toolbar" style="margin-bottom:10px">
+              <div class="btn-row">
+                <button class="btn btn-sm" :disabled="browser.parent === null" @click="browseTo(browser.parent)">
+                  ⬅ {{ t('up_dir') }}
+                </button>
+                <button class="btn btn-sm" :disabled="!browser.path" @click="selectAllVideos">
+                  {{ t('select_all_videos') }}
+                </button>
+                <button class="btn btn-sm" :disabled="!browser.selected.length" @click="clearSelection">
+                  {{ t('clear_selection') }} ({{ browser.selected.length }})
+                </button>
+                <button v-if="browser.path && !browser.scanningSpecs" class="btn btn-sm" @click="scanVisibleSpecs">
+                  🔍 {{ t('scan_page_specs') }}
+                </button>
+                <button v-else-if="browser.scanningSpecs" class="btn btn-sm btn-warn" @click="stopScanSpecs">
+                  {{ t('scanning_specs', { done: browser.scanDone, total: browser.scanTotal }) }} · {{ t('stop_scan') }}
+                </button>
+              </div>
+              <div class="btn-row" style="gap:6px">
+                <select v-model="browser.sortBy" style="width:104px;padding:5px 8px;font-size:13px">
+                  <option value="name">{{ t('sort_name') }}</option>
+                  <option value="size">{{ t('sort_size') }}</option>
+                  <option value="mtime">{{ t('sort_mtime') }}</option>
+                </select>
+                <button type="button" class="btn btn-sm" @click="toggleSortDir" style="padding:5px 9px">
+                  {{ browser.sortDir === 'asc' ? '↑' : '↓' }}
+                </button>
+                <input type="text" v-model="browser.filter" :placeholder="t('filter_files')" style="width:145px">
+              </div>
+            </div>
+
+            <div class="fs-list">
+              <div class="empty-box" v-if="browser.loading">{{ t('loading') }}</div>
+              <div class="empty-box" v-else-if="!filteredEntries.length">{{ t('empty_dir') }}</div>
+
+              <div class="fs-row" v-else v-for="e in filteredEntries" :key="e.path"
+                   :class="{selected: isSelected(e.path)}"
+                   @click="onRowClick(e)">
+                <input v-if="browser.path !== ''" type="checkbox" :checked="isSelected(e.path)"
+                       @click.stop="toggleSelect(e)">
+                <span>{{ e.is_dir ? '📁' : (e.is_video ? '🎬' : '📄') }}</span>
+                <div class="fs-main">
+                  <div class="fs-name-line">
+                    <span class="fs-name" :title="e.path"
+                          @click.stop="e.is_dir ? browseTo(e.path) : toggleSelect(e)"
+                          :style="{color: e.is_dir ? 'var(--accent)' : 'inherit', fontWeight: e.is_dir ? 600 : 400}">
+                      {{ e.name }}
+                    </span>
+                    <span class="badge-done-mini" v-if="e.transcoded">✓ {{ t('transcoded_badge') }}</span>
+                    <span class="spec-chip" v-if="browser.path === '' && e.role && e.role !== 'mount'">
+                      {{ t('dir_role_' + e.role) }}
+                    </span>
+                  </div>
+                  <div class="fs-spec-line" v-if="e.is_video && browser.specs[e.path]">
+                    <span class="spec-chip" v-if="browser.specs[e.path].width">{{ browser.specs[e.path].width }}×{{ browser.specs[e.path].height }}</span>
+                    <span class="spec-chip" v-if="browser.specs[e.path].fps">{{ formatFps(browser.specs[e.path].fps) }}</span>
+                    <span class="spec-chip" v-if="browser.specs[e.path].bitrate_kbps">{{ (browser.specs[e.path].bitrate_kbps / 1000).toFixed(1) }} Mbps</span>
+                    <span class="spec-chip" v-if="browser.specs[e.path].duration">{{ formatDuration(browser.specs[e.path].duration) }}</span>
+                    <span class="spec-chip" v-if="browser.specs[e.path].video_codec">{{ formatCodec(browser.specs[e.path].video_codec) }}</span>
+                  </div>
+                </div>
+                <span class="fs-size" v-if="!e.is_dir">{{ formatBytes(e.size) }}</span>
+                <button v-if="e.is_video" type="button" class="btn btn-sm"
+                        @click.stop="scanMedia(e.path)">{{ t('media_info') }}</button>
+                <button v-if="e.is_dir && browser.path !== ''" type="button" class="btn btn-sm"
+                        @click.stop="browseTo(e.path)">→</button>
+              </div>
+            </div>
+
+            <div class="toolbar" style="margin-top:10px">
+              <label class="check-inline">
+                <input type="checkbox" v-model="browser.recursive">
+                {{ t('recursive') }}
+              </label>
+              <span class="mono" style="color:var(--accent);font-weight:600" v-if="browser.selected.length">
+                {{ t('files_to_add', { n: browser.count, size: formatBytes(browser.totalSize) }) }}
+              </span>
+            </div>
+          </div>
+
+          <!-- Right: Encode & Output Settings -->
+          <div>
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('encode_settings') }}</h3>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" @click="newJob.customize = !newJob.customize">
+                    {{ newJob.customize ? t('hide_editor') : t('customize') }}
+                  </button>
+                  <button v-if="newJob.customize" type="button" class="btn btn-sm" @click="saveInlineAsProfile">
+                    {{ t('save_as_profile') }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="field" style="margin-bottom:12px">
+                <label>{{ t('use_profile') }}</label>
+                <select v-model="newJob.profileId" @change="onNewJobProfileChange">
+                  <optgroup :label="t('profile_group_saved')">
+                    <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+                  </optgroup>
+                  <optgroup :label="t('profile_group_hb_preset')">
+                    <option value="__preset__">{{ t('use_hb_preset_opt') }}</option>
+                  </optgroup>
+                </select>
+              </div>
+
+              <div class="field" v-if="newJob.profileId === '__preset__'" style="margin-bottom:12px">
+                <label>{{ t('choose_hb_preset') }}</label>
+                <select v-model="newJob.selectedPreset" @change="onNewJobPresetChange">
+                  <optgroup v-for="g in presets" :key="g.category" :label="g.category">
+                    <option v-for="p in g.presets" :key="p.name" :value="p.name" :title="p.description || p.name">
+                      {{ p.name }}
+                    </option>
+                  </optgroup>
+                </select>
+              </div>
+
+              <div class="profile-summary" v-if="!newJob.customize && newJobSummary.length">
+                <span class="ps-item" v-for="it in newJobSummary" :key="it.key">
+                  <span class="ps-key">{{ it.key }}</span>
+                  <span class="ps-val">{{ it.val }}</span>
+                </span>
+              </div>
+
+              <div v-if="newJob.customize" style="border-top:1px solid var(--border);padding-top:12px">
+                <profile-editor
+                  :profile="newJob.profile"
+                  :caps="caps"
+                  :presets="presets"
+                  :enc-opts="encOpts"
+                  :t="t"
+                  :preview-cmd="newJob.previewCmd"
+                  :hide-base-preset="true"
+                  @load-enc-opts="loadEncOpts"
+                  @preview="refreshNewJobPreview"
+                  @copy="copyText">
+                </profile-editor>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('output_settings') }}</h3>
+              </div>
+              <output-editor
+                :model-value="newJob.output"
+                :t="t"
+                @pick-dir="(field) => openDirPicker(newJob.output[field] || env.default_output, (p) => newJob.output[field] = p)">
+              </output-editor>
+
+              <div style="margin-top:18px;display:flex;justify-content:flex-end">
+                <button type="button" class="btn btn-primary btn-lg"
+                        :disabled="!browser.selected.length || newJob.submitting"
+                        @click="submitJobs">
+                  ▶ {{ t('add_to_queue') }} ({{ browser.count }})
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- 3. HISTORY VIEW                                                 -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'history'">
+          <!-- History Stats Cards -->
+          <div class="stats-grid" v-if="history.stats">
+            <div class="stat-card">
+              <div class="stat-label">{{ t('hist_done_count') }}</div>
+              <div class="stat-value">{{ history.stats.done_count || 0 }}</div>
+              <div class="stat-sub">{{ t('total_n', { n: history.total }) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">{{ t('hist_src_total') }}</div>
+              <div class="stat-value">{{ formatBytes(history.stats.src_bytes) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">{{ t('hist_out_total') }}</div>
+              <div class="stat-value">{{ formatBytes(history.stats.out_bytes) }}</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">{{ t('hist_saved_total') }}</div>
+              <div class="stat-value" style="color:var(--green)">{{ formatBytes(history.stats.saved_bytes) }}</div>
+              <div class="stat-sub" v-if="history.stats.ratio_pct">{{ t('hist_avg_ratio', { r: history.stats.ratio_pct }) }}</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="filter-bar">
+              <select v-model="history.status" @change="history.page=1;loadHistory()" style="width:135px">
+                <option value="">{{ t('all') }}</option>
+                <option value="done">{{ t('st_done') }}</option>
+                <option value="failed">{{ t('st_failed') }}</option>
+                <option value="cancelled">{{ t('st_cancelled') }}</option>
+                <option value="skipped">{{ t('st_skipped') }}</option>
+              </select>
+
+              <select v-model="history.profile" @change="history.page=1;loadHistory()" style="width:200px">
+                <option value="">{{ t('all_profiles') }}</option>
+                <option v-for="pname in history.profiles" :key="pname" :value="pname">{{ pname }}</option>
+              </select>
+
+              <div class="btn-row" style="gap:6px">
+                <input type="date" v-model="history.dateFrom" :title="t('date_from')"
+                       @change="history.page=1;loadHistory()" style="width:155px">
+                <span class="muted">~</span>
+                <input type="date" v-model="history.dateTo" :title="t('date_to')"
+                       @change="history.page=1;loadHistory()" style="width:155px">
+              </div>
+
+              <div class="btn-row" style="gap:5px">
+                <button type="button" class="btn btn-sm" @click="setHistoryDatePreset('today')">{{ t('filter_today') }}</button>
+                <button type="button" class="btn btn-sm" @click="setHistoryDatePreset('7d')">{{ t('filter_7d') }}</button>
+                <button type="button" class="btn btn-sm" @click="setHistoryDatePreset('30d')">{{ t('filter_30d') }}</button>
+              </div>
+
+              <input type="text" v-model="history.q" :placeholder="t('search')"
+                     @keyup.enter="history.page=1;loadHistory()" style="width:200px">
+              <button class="btn btn-primary btn-sm" @click="history.page=1;loadHistory()">{{ t('search') }}</button>
+              <button class="btn btn-sm" @click="resetHistoryFilters">{{ t('reset_filters') }}</button>
+            </div>
+
+            <div class="toolbar" style="margin-bottom:14px">
+              <span class="muted" style="font-size:13.5px">{{ t('total_n', { n: history.total }) }}</span>
+              <div class="btn-row">
+                <button class="btn btn-sm" @click="clearHistory(['done'])">{{ t('clear_done') }}</button>
+                <button class="btn btn-sm" @click="clearHistory(['failed'])">{{ t('clear_failed') }}</button>
+                <button class="btn btn-sm btn-danger" @click="clearHistory(['done','failed','cancelled','skipped'])">
+                  {{ t('clear_all') }}
+                </button>
+              </div>
+            </div>
+
+            <div class="empty-box" v-if="!history.items.length">{{ t('no_history') }}</div>
+
+            <div class="table-wrap" v-else>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:60px">#</th>
+                    <th style="width:95px">{{ t('status') }}</th>
+                    <th>{{ t('file') }}</th>
+                    <th style="width:240px">{{ t('profile') }} / {{ t('output_spec') }}</th>
+                    <th style="width:200px">{{ t('size') }}</th>
+                    <th style="width:175px">{{ t('finished_at') }}</th>
+                    <th style="width:275px">{{ t('actions') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="j in history.items" :key="j.id">
+                    <td class="mono">#{{ j.id }}</td>
+                    <td><span class="badge" :class="'badge-' + j.status">{{ t('st_' + j.status) }}</span></td>
+                    <td>
+                      <div style="font-weight:600">{{ basename(j.source) }}</div>
+                      <div class="mono muted" v-if="j.output">→ {{ j.output }}</div>
+                      <div style="color:var(--red);font-size:13px" v-if="j.error">{{ j.error.split('\n')[0] }}</div>
+                    </td>
+                    <td>
+                      <span class="badge badge-purple">{{ j.profile_name || 'Custom' }}</span>
+                      <div class="spec-row" v-if="j.out_codec || j.out_width || j.out_fps">
+                        <span class="spec-chip" v-if="j.out_codec">{{ formatCodec(j.out_codec) }}</span>
+                        <span class="spec-chip" v-if="j.out_width && j.out_height">{{ j.out_width }}×{{ j.out_height }}</span>
+                        <span class="spec-chip" v-if="j.out_fps">{{ formatFps(j.out_fps) }}</span>
+                      </div>
+                    </td>
+                    <td class="mono">
+                      <span>{{ formatBytes(j.src_size) }}</span>
+                      <template v-if="j.out_size">
+                        → <strong>{{ formatBytes(j.out_size) }}</strong>
+                        <span class="muted"> ({{ compressionRatio(j) }})</span>
+                      </template>
+                    </td>
+                    <td class="mono muted">{{ formatTime(j.finished_at) }}</td>
+                    <td>
+                      <div class="btn-row">
+                        <button v-if="j.status === 'done' && j.output" class="btn btn-sm btn-primary" @click="openVideoPreview(j)">▶ {{ t('preview_video') }}</button>
+                        <button class="btn btn-sm" @click="openJobLog(j.id)">{{ t('log') }}</button>
+                        <button class="btn btn-sm" @click="openJobDetail(j.id)">{{ t('detail') }}</button>
+                        <button class="btn btn-sm" @click="jobAction(j.id, 'retry')">{{ t('retry') }}</button>
+                        <button class="btn btn-sm btn-danger" @click="deleteHistoryJob(j.id)">{{ t('delete') }}</button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="toolbar" style="margin-top:16px" v-if="history.total > 0">
+              <span class="muted">{{ t('total_n', { n: history.total }) }}</span>
+              <div class="btn-row">
+                <button class="btn btn-sm" :disabled="history.page <= 1"
+                        @click="history.page--;loadHistory()">{{ t('prev_page') }}</button>
+                <span class="mono">{{ history.page }} / {{ Math.max(1, Math.ceil(history.total / history.size)) }}</span>
+                <button class="btn btn-sm" :disabled="history.page * history.size >= history.total"
+                        @click="history.page++;loadHistory()">{{ t('next_page') }}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- 4. PROFILES & PRESETS VIEW                                      -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'profiles'">
+          <div class="split-profiles">
+            <!-- Left: Profile List & Preset Import -->
+            <div>
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">{{ t('profiles') }}</h3>
+                  <button class="btn btn-sm btn-primary" @click="createNewProfile">＋ {{ t('create') }}</button>
+                </div>
+
+                <div class="side-list">
+                  <div class="side-item" v-for="p in profiles" :key="p.id"
+                       :class="{active: profEdit.id === p.id}"
+                       @click="selectProfile(p)">
+                    <div class="side-item-title">{{ p.name }}</div>
+                    <div class="side-item-sub">
+                      {{ (p.data.format || 'mp4').toUpperCase() }} · {{ p.data.video?.encoder || p.data.base_preset || 'preset' }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- HandBrake GUI JSON Presets Card (Collapsible) -->
+              <div class="card">
+                <div class="card-header">
+                  <h3 class="card-title">{{ t('custom_presets') }}</h3>
+                  <button class="btn btn-sm" @click="presetImport.open = true">＋ {{ t('import_preset') }}</button>
+                </div>
+                <div class="hint" style="margin-bottom:10px">{{ t('custom_presets_hint') }}</div>
+
+                <div class="side-list" v-if="customPresets.length">
+                  <div class="preset-file-card" v-for="cp in customPresets" :key="cp.path">
+                    <div class="preset-file-head" @click="togglePresetFile(cp.path)">
+                      <span class="preset-file-name" :title="cp.file">
+                        <span class="preset-chevron" :class="{open: !!expandedPresets[cp.path]}">▶</span>
+                        <span>{{ cp.file }}</span>
+                      </span>
+                      <div class="btn-row" style="gap:6px;flex-shrink:0" @click.stop>
+                        <span class="badge badge-queued" v-if="cp.presets && cp.presets.length">
+                          {{ t('presets_count', { n: cp.presets.length }) }}
+                        </span>
+                        <button v-if="cp.deletable" class="btn btn-sm btn-danger"
+                                @click="deleteCustomPreset(cp.file)">{{ t('delete') }}</button>
+                        <span v-else class="badge badge-queued">{{ t('gui_preset') }}</span>
+                      </div>
+                    </div>
+                    <div class="preset-file-body" v-if="expandedPresets[cp.path]">
+                      <template v-if="cp.presets && cp.presets.length">
+                        <span class="preset-tag" v-for="pn in cp.presets" :key="pn">{{ pn }}</span>
+                      </template>
+                      <span class="muted" v-else>{{ t('none') }}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="muted" style="font-size:13.5px" v-else>{{ t('none') }}</div>
+              </div>
+            </div>
+
+            <!-- Right: Profile Editor -->
+            <div class="card">
+              <div class="card-header">
+                <div class="input-group" style="max-width:420px;flex:1">
+                  <input type="text" v-model="profEdit.name" :placeholder="t('name')" style="font-weight:600">
+                </div>
+                <div class="btn-row">
+                  <button class="btn" v-if="profEdit.id" @click="duplicateProfile">{{ t('duplicate') }}</button>
+                  <button class="btn btn-danger" v-if="profEdit.id" @click="removeProfile(profEdit.id)">{{ t('delete') }}</button>
+                  <button class="btn btn-primary" @click="saveProfile">{{ t('save') }}</button>
+                </div>
+              </div>
+
+              <profile-editor
+                :profile="profEdit.data"
+                :caps="caps"
+                :presets="presets"
+                :enc-opts="encOpts"
+                :t="t"
+                :preview-cmd="profEdit.previewCmd"
+                @load-enc-opts="loadEncOpts"
+                @preview="refreshProfilePreview"
+                @copy="copyText">
+              </profile-editor>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- 5. WATCH FOLDERS VIEW                                           -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'watch'">
+          <div class="card">
+            <div class="toolbar">
+              <div class="btn-row">
+                <button class="btn btn-primary" @click="openNewRule">＋ {{ t('new_rule') }}</button>
+                <button class="btn" @click="loadWatchRules">{{ t('refresh') }}</button>
+              </div>
+              <div class="muted mono" style="font-size:12px">
+                <span v-if="state.watcher.last_scan">{{ t('last_scan') }}: {{ formatTime(state.watcher.last_scan) }}</span>
+                <span v-if="state.watcher.pending" style="margin-left:12px;color:var(--amber)">
+                  {{ t('pending_files', { n: state.watcher.pending }) }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" v-if="!watchRules.length">
+            <div class="empty-box">{{ t('no_rules') }}</div>
+          </div>
+
+          <div class="card" v-for="r in watchRules" :key="r.id">
+            <div class="toolbar">
+              <div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <strong style="font-size:15px">{{ r.name }}</strong>
+                  <span class="badge" :class="r.enabled ? 'badge-done' : 'badge-cancelled'">
+                    {{ r.enabled ? t('enabled') : t('disabled') }}
+                  </span>
+                  <span class="badge badge-purple">{{ profileNameById(r.data.profile_id) }}</span>
+                </div>
+                <div class="mono muted" style="margin-top:4px">
+                  {{ r.data.watch_dir }} → {{ r.data.output?.same_as_source ? t('same_as_source') : (r.data.output?.output_dir || env.default_output) }}
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:4px">
+                  {{ t('seen_files', { n: r.seen || 0 }) }} · {{ t('rule_jobs', { n: r.jobs || 0 }) }}
+                  · {{ t('stable_seconds') }}: {{ r.data.stable_seconds }}s
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button class="btn btn-sm" @click="toggleRuleEnabled(r)">
+                  {{ r.enabled ? t('disabled') : t('enabled') }}
+                </button>
+                <button class="btn btn-sm" @click="scanRuleNow(r.id)">{{ t('scan_now') }}</button>
+                <button class="btn btn-sm" @click="openEditRule(r)">{{ t('edit') }}</button>
+                <button class="btn btn-sm" @click="resetRuleSeen(r.id)">{{ t('reset_seen') }}</button>
+                <button class="btn btn-sm btn-danger" @click="deleteRule(r.id)">{{ t('delete') }}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- 6. SETTINGS VIEW                                                -->
+        <!-- =============================================================== -->
+        <section v-if="view === 'settings'" class="split-2">
+          <div>
+            <!-- Appearance (Day/Night & Language) -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('appearance') }}</h3>
+              </div>
+
+              <div class="form-grid">
+                <div class="field col-span-2">
+                  <label>{{ t('theme_mode') }}</label>
+                  <div class="segmented">
+                    <button type="button" class="seg-btn" :class="{active: themeMode==='light'}" @click="setThemeMode('light')">
+                      ☀️ {{ t('theme_light') }}
+                    </button>
+                    <button type="button" class="seg-btn" :class="{active: themeMode==='dark'}" @click="setThemeMode('dark')">
+                      🌙 {{ t('theme_dark') }}
+                    </button>
+                    <button type="button" class="seg-btn" :class="{active: themeMode==='auto'}" @click="setThemeMode('auto')">
+                      🖥 {{ t('theme_auto') }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field col-span-2">
+                  <label>{{ t('language') }}</label>
+                  <div class="segmented">
+                    <button type="button" class="seg-btn" :class="{active: lang==='zh'}" @click="setLang('zh')">中文</button>
+                    <button type="button" class="seg-btn" :class="{active: lang==='en'}" @click="setLang('en')">English</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Directory Management (Storage / Output / Watch) -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">📁 {{ t('dir_settings') }}</h3>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm" @click="openSetupWizard">{{ t('open_setup_wizard') }}</button>
+                  <button type="button" class="btn btn-primary btn-sm" :disabled="dirForm.saving" @click="saveDirs(false)">{{ t('save') }}</button>
+                </div>
+              </div>
+              <div class="hint" style="margin-bottom:12px">{{ t('dir_settings_hint') }}</div>
+
+              <div class="form-grid">
+                <div class="field col-span-2">
+                  <div class="toolbar" style="margin-bottom:4px">
+                    <label style="font-size:13.5px;font-weight:550;color:var(--text-muted)">{{ t('storage_dirs') }}</label>
+                    <button type="button" class="btn btn-sm" @click="addStorageRoot">{{ t('add_storage_dir') }}</button>
+                  </div>
+                  <div class="input-group" v-for="(sr, idx) in dirForm.storage_roots" :key="idx" style="margin-bottom:6px">
+                    <input type="text" v-model="dirForm.storage_roots[idx]" placeholder="/data/storage">
+                    <button type="button" class="btn btn-sm" @click="pickStorageRoot(idx)">{{ t('browse') }}</button>
+                    <button type="button" class="btn btn-sm btn-danger" v-if="dirForm.storage_roots.length > 1" @click="removeStorageRoot(idx)">×</button>
+                  </div>
+                </div>
+
+                <div class="field col-span-2">
+                  <label>{{ t('default_output_dir') }}</label>
+                  <div class="input-group">
+                    <input type="text" v-model="dirForm.output_dir" placeholder="/data/output">
+                    <button type="button" class="btn btn-sm" @click="pickDirFormField('output_dir')">{{ t('browse') }}</button>
+                  </div>
+                </div>
+
+                <div class="field col-span-2">
+                  <label>{{ t('default_watch_dir') }}</label>
+                  <div class="input-group">
+                    <input type="text" v-model="dirForm.watch_dir" placeholder="/data/watch">
+                    <button type="button" class="btn btn-sm" @click="pickDirFormField('watch_dir')">{{ t('browse') }}</button>
+                  </div>
+                  <div class="hint">{{ t('watch_dir_optional_hint') }}</div>
+                </div>
+
+                <div class="field col-span-2">
+                  <label class="check-inline">
+                    <input type="checkbox" v-model="dirForm.create_missing">
+                    {{ t('auto_create_missing') }}
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- General Settings -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('general') }}</h3>
+                <button class="btn btn-primary btn-sm" @click="saveSettings">{{ t('save') }}</button>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label>{{ t('watch_interval') }}</label>
+                  <input type="number" min="5" max="3600" v-model.number="settingsForm.watch_interval">
+                </div>
+                <div class="field">
+                  <label>{{ t('history_keep_days') }} ({{ t('keep_days_hint') }})</label>
+                  <input type="number" min="0" max="3650" v-model.number="settingsForm.history_keep_days">
+                </div>
+                <div class="field col-span-2">
+                  <label>{{ t('video_extensions') }}</label>
+                  <input type="text" v-model="settingsForm.video_extensions">
+                </div>
+                <div class="field col-span-2">
+                  <label>{{ t('exclude_extensions') }}</label>
+                  <input type="text" v-model="settingsForm.exclude_extensions" placeholder="ts,wmv,part,tmp">
+                  <div class="hint">{{ t('exclude_extensions_hint') }}</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Notifications -->
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('notifications') }}</h3>
+                <div class="btn-row">
+                  <button class="btn btn-sm" @click="testNotify">{{ t('test_notify') }}</button>
+                  <button class="btn btn-primary btn-sm" @click="saveSettings">{{ t('save') }}</button>
+                </div>
+              </div>
+
+              <div class="field" style="margin-bottom:12px">
+                <label>{{ t('notify_on') }}</label>
+                <div class="btn-row" style="gap:16px;margin-top:4px">
+                  <label class="check-inline"><input type="checkbox" v-model="settingsForm.notify.on_success">{{ t('on_success') }}</label>
+                  <label class="check-inline"><input type="checkbox" v-model="settingsForm.notify.on_failure">{{ t('on_failure') }}</label>
+                  <label class="check-inline"><input type="checkbox" v-model="settingsForm.notify.on_queue_done">{{ t('on_queue_done') }}</label>
+                </div>
+              </div>
+
+              <div class="form-grid">
+                <div class="field col-span-2">
+                  <label>{{ t('wecom') }}</label>
+                  <input type="text" v-model="settingsForm.notify.wecom_webhook" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...">
+                </div>
+                <div class="field col-span-2">
+                  <label>{{ t('bark_url') }}</label>
+                  <input type="text" v-model="settingsForm.notify.bark_url" :placeholder="t('bark_hint')">
+                </div>
+                <div class="field">
+                  <label>{{ t('telegram_token') }}</label>
+                  <input type="text" v-model="settingsForm.notify.telegram_token">
+                </div>
+                <div class="field">
+                  <label>{{ t('telegram_chat') }}</label>
+                  <input type="text" v-model="settingsForm.notify.telegram_chat_id">
+                </div>
+                <div class="field">
+                  <label>{{ t('serverchan') }}</label>
+                  <input type="text" v-model="settingsForm.notify.serverchan_key" placeholder="SCT...">
+                </div>
+                <div class="field">
+                  <label>{{ t('webhook') }}</label>
+                  <input type="text" v-model="settingsForm.notify.webhook_url" placeholder="https://...">
+                </div>
+              </div>
+
+              <div v-if="notifyTestResult" class="code-box" style="margin-top:12px">
+                {{ t('test_result') }}: {{ JSON.stringify(notifyTestResult, null, 2) }}
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Disks & Environment Info -->
+          <div>
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('disks') }}</h3>
+              </div>
+              <div v-for="d in disks" :key="d.path" style="margin-bottom:14px">
+                <div class="toolbar" style="font-size:13px;margin-bottom:5px">
+                  <span class="mono" style="font-weight:600">{{ d.path }}</span>
+                  <span class="mono muted">{{ formatBytes(d.free) }} {{ t('free') }} / {{ formatBytes(d.total) }}</span>
+                </div>
+                <div class="progress-wrap">
+                  <div class="progress-fill" :style="{width: (d.total ? (d.used / d.total * 100) : 0).toFixed(1) + '%'}"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">{{ t('about') }}</h3>
+              </div>
+              <table class="data-table">
+                <tbody>
+                  <tr>
+                    <td class="muted">{{ t('webui_version') }}</td>
+                    <td class="mono">{{ env.version }}</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('handbrake_status') }}</td>
+                    <td>
+                      <span class="badge" :class="env.handbrake_ok ? 'badge-done' : 'badge-failed'">
+                        {{ env.handbrake_ok ? t('ok') : (env.handbrake_error || 'Error') }}
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('handbrake_version') }}</td>
+                    <td class="mono">{{ env.handbrake_version || '—' }} ({{ env.handbrake_cli }})</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">RKMPP Encoders</td>
+                    <td class="mono">{{ caps.video_encoders.filter(e => e.includes('rkmpp')).join(', ') || '—' }}</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('browse_roots') }}</td>
+                    <td class="mono">{{ (env.browse_roots || []).join(', ') }}</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('default_output') }}</td>
+                    <td class="mono">{{ env.default_output }}</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('file_owner') }}</td>
+                    <td class="mono">{{ env.output_uid }}:{{ env.output_gid }}</td>
+                  </tr>
+                  <tr>
+                    <td class="muted">{{ t('data_dir') }}</td>
+                    <td class="mono">{{ env.data_dir }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- ===================================================================== -->
+  <!-- MODALS                                                                -->
+  <!-- ===================================================================== -->
+
+  <!-- 1. Media Info Scan Modal -->
+  <div class="modal-backdrop" v-if="mediaModal.open" @click.self="mediaModal.open=false">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">{{ t('media_info') }} · {{ basename(mediaModal.path) }}</div>
+        <button class="btn btn-sm" @click="mediaModal.open=false">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body">
+        <div class="empty-box" v-if="mediaModal.loading">{{ t('scanning') }}</div>
+        <div class="code-box" style="color:var(--red)" v-else-if="mediaModal.error">{{ mediaModal.error }}</div>
+        <div v-else-if="mediaModal.info">
+          <div class="form-grid-3" style="margin-bottom:14px">
+            <div class="field"><label>{{ t('resolution') }}</label><div class="mono">{{ mediaModal.info.width }} × {{ mediaModal.info.height }} <span v-if="mediaModal.info.hdr" class="badge badge-paused">{{ t('hdr_badge') }}</span></div></div>
+            <div class="field"><label>{{ t('duration') }}</label><div class="mono">{{ formatDuration(mediaModal.info.duration) }}</div></div>
+            <div class="field"><label>{{ t('framerate') }}</label><div class="mono">{{ mediaModal.info.fps }} fps</div></div>
+            <div class="field"><label>{{ t('video_codec') }}</label><div class="mono">{{ mediaModal.info.video_codec }}</div></div>
+            <div class="field"><label>{{ t('format') }}</label><div class="mono">{{ mediaModal.info.container }}</div></div>
+            <div class="field"><label>{{ t('chapters') }}</label><div class="mono">{{ mediaModal.info.chapters }}</div></div>
+          </div>
+
+          <h4 style="margin:12px 0 6px">{{ t('audio_tracks') }} ({{ mediaModal.info.audio.length }})</h4>
+          <table class="data-table" v-if="mediaModal.info.audio.length">
+            <thead><tr><th>#</th><th>Language</th><th>Codec</th><th>Channels</th><th>Description</th></tr></thead>
+            <tbody>
+              <tr v-for="a in mediaModal.info.audio" :key="a.track">
+                <td class="mono">{{ a.track }}</td>
+                <td>{{ a.language }} ({{ a.lang_code }})</td>
+                <td class="mono">{{ a.codec }}</td>
+                <td class="mono">{{ a.channels }}</td>
+                <td class="muted">{{ a.description }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="muted" v-else>{{ t('none') }}</div>
+
+          <h4 style="margin:14px 0 6px">{{ t('subtitle_tracks') }} ({{ mediaModal.info.subtitles.length }})</h4>
+          <table class="data-table" v-if="mediaModal.info.subtitles.length">
+            <thead><tr><th>#</th><th>Language</th><th>Format</th><th>Name</th></tr></thead>
+            <tbody>
+              <tr v-for="s in mediaModal.info.subtitles" :key="s.track">
+                <td class="mono">{{ s.track }}</td>
+                <td>{{ s.language }} ({{ s.lang_code }})</td>
+                <td class="mono">{{ s.source }}</td>
+                <td class="muted">{{ s.name }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="muted" v-else>{{ t('none') }}</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- First-Run Directory Setup Wizard Modal -->
+  <div class="modal-backdrop" v-if="setupModal.open">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">🚀 {{ t('setup_title') }}</div>
+        <button type="button" class="btn btn-sm" @click="skipSetupWizard">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="hint" style="margin-bottom:14px;font-size:14px;line-height:1.55;color:var(--text)">
+          {{ t('setup_desc', { mounts: (dirForm.mount_roots || []).join(', ') || '/' }) }}
+        </div>
+
+        <div class="form-grid">
+          <div class="field col-span-2">
+            <div class="toolbar" style="margin-bottom:4px">
+              <label style="font-size:13.5px;font-weight:550;color:var(--text-muted)">{{ t('storage_dirs') }}</label>
+              <button type="button" class="btn btn-sm" @click="addStorageRoot">{{ t('add_storage_dir') }}</button>
+            </div>
+            <div class="input-group" v-for="(sr, idx) in dirForm.storage_roots" :key="idx" style="margin-bottom:6px">
+              <input type="text" v-model="dirForm.storage_roots[idx]" placeholder="/data/storage">
+              <button type="button" class="btn btn-sm" @click="pickStorageRoot(idx)">{{ t('browse') }}</button>
+              <button type="button" class="btn btn-sm btn-danger" v-if="dirForm.storage_roots.length > 1" @click="removeStorageRoot(idx)">×</button>
+            </div>
+          </div>
+
+          <div class="field col-span-2">
+            <label>{{ t('default_output_dir') }}</label>
+            <div class="input-group">
+              <input type="text" v-model="dirForm.output_dir" placeholder="/data/output">
+              <button type="button" class="btn btn-sm" @click="pickDirFormField('output_dir')">{{ t('browse') }}</button>
+            </div>
+          </div>
+
+          <div class="field col-span-2">
+            <label>{{ t('default_watch_dir') }}</label>
+            <div class="input-group">
+              <input type="text" v-model="dirForm.watch_dir" placeholder="/data/watch">
+              <button type="button" class="btn btn-sm" @click="pickDirFormField('watch_dir')">{{ t('browse') }}</button>
+            </div>
+            <div class="hint">{{ t('watch_dir_optional_hint') }}</div>
+          </div>
+
+          <div class="field col-span-2">
+            <label class="check-inline">
+              <input type="checkbox" v-model="dirForm.create_missing">
+              {{ t('auto_create_missing') }}
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" @click="skipSetupWizard">{{ t('setup_later') }}</button>
+        <button type="button" class="btn btn-primary" :disabled="dirForm.saving" @click="saveDirs(true)">
+          ✓ {{ t('setup_save_start') }}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Directory Picker Modal -->
+  <div class="modal-backdrop" v-if="dirPicker.open" @click.self="dirPicker.open=false" style="z-index:1100">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">{{ t('choose_dir') }}</div>
+        <button class="btn btn-sm" @click="dirPicker.open=false">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body">
+        <div class="toolbar" style="margin-bottom:10px">
+          <div class="btn-row">
+            <button class="btn btn-sm" @click="loadPickerDir('')">🏠 {{ t('roots') }}</button>
+            <button class="btn btn-sm" :disabled="dirPicker.parent === null" @click="loadPickerDir(dirPicker.parent)">
+              ⬅ {{ t('up_dir') }}
+            </button>
+          </div>
+          <button class="btn btn-sm" :disabled="!dirPicker.path"
+                  @click="createNewFolder(dirPicker.path, () => loadPickerDir(dirPicker.path))">
+            ＋ {{ t('new_folder') }}
+          </button>
+        </div>
+        <div class="mono" style="margin-bottom:8px;padding:6px 9px;background:var(--bg-input);border-radius:5px">
+          {{ dirPicker.path || '/' }}
+        </div>
+        <div class="fs-list" style="max-height:320px">
+          <div class="empty-box" v-if="!dirPicker.entries.length">{{ t('empty_dir') }}</div>
+          <div class="fs-row" v-for="e in dirPicker.entries" :key="e.path" @click="loadPickerDir(e.path)">
+            <span>📁</span>
+            <span class="fs-name">{{ e.name }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" @click="dirPicker.open=false">{{ t('cancel') }}</button>
+        <button class="btn btn-primary" :disabled="!dirPicker.path" @click="confirmDirPicker">
+          {{ t('choose_this_dir') }}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Job Log Modal -->
+  <div class="modal-backdrop" v-if="logModal.open" @click.self="closeJobLog">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title">{{ t('log') }} · #{{ logModal.jid }}</div>
+        <div class="btn-row">
+          <label class="check-inline">
+            <input type="checkbox" v-model="logModal.autoScroll">
+            {{ t('auto_scroll') }}
+          </label>
+          <button class="btn btn-sm" @click="copyText(logModal.text)">{{ t('copy') }}</button>
+          <button class="btn btn-sm" @click="closeJobLog">{{ t('close') }}</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="code-box" ref="logBoxRef">{{ logModal.text || '…' }}</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Job Detail Modal -->
+  <div class="modal-backdrop" v-if="detailModal.open" @click.self="detailModal.open=false">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title">{{ t('detail') }} · #{{ detailModal.job?.id }}</div>
+        <button class="btn btn-sm" @click="detailModal.open=false">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body" v-if="detailModal.job">
+        <table class="data-table">
+          <tbody>
+            <tr><td class="muted" style="width:130px">{{ t('status') }}</td><td><span class="badge" :class="'badge-'+detailModal.job.status">{{ t('st_'+detailModal.job.status) }}</span></td></tr>
+            <tr><td class="muted">{{ t('source') }}</td><td class="mono">{{ detailModal.job.source }}</td></tr>
+            <tr><td class="muted">{{ t('output') }}</td><td class="mono">{{ detailModal.job.output || '—' }}</td></tr>
+            <tr><td class="muted">{{ t('profile') }}</td><td>{{ detailModal.job.profile_name }}</td></tr>
+            <tr v-if="detailModal.job.out_codec || detailModal.job.out_width || detailModal.job.out_fps">
+              <td class="muted">{{ t('output_spec') }}</td>
+              <td>
+                <div class="spec-row" style="margin-top:0">
+                  <span class="spec-chip" v-if="detailModal.job.out_codec">{{ formatCodec(detailModal.job.out_codec) }}</span>
+                  <span class="spec-chip" v-if="detailModal.job.out_width && detailModal.job.out_height">{{ detailModal.job.out_width }}×{{ detailModal.job.out_height }}</span>
+                  <span class="spec-chip" v-if="detailModal.job.out_fps">{{ formatFps(detailModal.job.out_fps) }}</span>
+                </div>
+              </td>
+            </tr>
+            <tr><td class="muted">{{ t('size') }}</td><td class="mono">{{ formatBytes(detailModal.job.src_size) }} → {{ formatBytes(detailModal.job.out_size) }}</td></tr>
+            <tr><td class="muted">{{ t('created_at') }}</td><td class="mono">{{ formatTime(detailModal.job.created_at) }}</td></tr>
+            <tr><td class="muted">{{ t('started_at') }}</td><td class="mono">{{ formatTime(detailModal.job.started_at) }}</td></tr>
+            <tr><td class="muted">{{ t('finished_at') }}</td><td class="mono">{{ formatTime(detailModal.job.finished_at) }}</td></tr>
+            <tr v-if="detailModal.job.error"><td class="muted">{{ t('error') }}</td><td class="mono" style="color:var(--red);white-space:pre-wrap">{{ detailModal.job.error }}</td></tr>
+          </tbody>
+        </table>
+        <div v-if="detailModal.job.command" style="margin-top:14px">
+          <div class="toolbar" style="margin-bottom:6px">
+            <span class="muted">{{ t('command') }}</span>
+            <button class="btn btn-sm" @click="copyText(detailModal.job.command)">{{ t('copy') }}</button>
+          </div>
+          <div class="code-box">{{ detailModal.job.command }}</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Import Preset JSON Modal -->
+  <div class="modal-backdrop" v-if="presetImport.open" @click.self="presetImport.open=false">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">{{ t('import_preset') }}</div>
+        <button class="btn btn-sm" @click="presetImport.open=false">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body">
+        <div class="field" style="margin-bottom:12px">
+          <label>{{ t('load_json_file') }}</label>
+          <input type="file" accept=".json,application/json" @change="onPickLocalPresetJson">
+        </div>
+        <div class="field" style="margin-bottom:12px">
+          <label>{{ t('preset_file_name') }}</label>
+          <input type="text" v-model="presetImport.name" placeholder="my_rkmpp_preset">
+        </div>
+        <div class="field">
+          <label>{{ t('preset_json') }}</label>
+          <textarea rows="10" v-model="presetImport.content" placeholder='{"PresetList": [...]}'></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" @click="presetImport.open=false">{{ t('cancel') }}</button>
+        <button class="btn btn-primary" :disabled="!presetImport.content.trim()" @click="submitPresetImport">
+          {{ t('save') }}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. Watch Rule Editor Modal -->
+  <div class="modal-backdrop" v-if="ruleModal.open" @click.self="ruleModal.open=false">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title">{{ ruleModal.id ? t('edit') : t('new_rule') }}</div>
+        <button class="btn btn-sm" @click="ruleModal.open=false">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid" style="margin-bottom:14px">
+          <div class="field">
+            <label>{{ t('name') }}</label>
+            <input type="text" v-model="ruleModal.name">
+          </div>
+          <div class="field">
+            <label>{{ t('use_profile') }}</label>
+            <select v-model="ruleModal.data.profile_id">
+              <option v-for="p in profiles" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </div>
+
+          <div class="field col-span-2">
+            <label>{{ t('watch_dir') }}</label>
+            <div class="input-group">
+              <input type="text" v-model="ruleModal.data.watch_dir">
+              <button type="button" class="btn"
+                      @click="openDirPicker(ruleModal.data.watch_dir, (p) => ruleModal.data.watch_dir = p)">
+                {{ t('browse') }}
+              </button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>{{ t('stable_seconds') }}</label>
+            <input type="number" min="0" max="3600" v-model.number="ruleModal.data.stable_seconds">
+            <div class="hint">{{ t('stable_hint') }}</div>
+          </div>
+
+          <div class="field">
+            <label>{{ t('extensions') }}</label>
+            <input type="text" v-model="ruleModal.data.extensions" placeholder="mp4,mkv,mov,ts">
+            <div class="hint">{{ t('extensions_hint') }}</div>
+          </div>
+
+          <div class="field col-span-2">
+            <div class="btn-row" style="gap:20px">
+              <label class="check-inline"><input type="checkbox" v-model="ruleModal.enabled">{{ t('enabled') }}</label>
+              <label class="check-inline"><input type="checkbox" v-model="ruleModal.data.recursive">{{ t('recursive') }}</label>
+              <label class="check-inline" v-if="!ruleModal.id">
+                <input type="checkbox" v-model="ruleModal.data.process_existing">{{ t('process_existing') }}
+              </label>
+            </div>
+            <div class="hint" v-if="!ruleModal.id">{{ t('process_existing_hint') }}</div>
+          </div>
+        </div>
+
+        <h4 style="margin:14px 0 10px;border-top:1px solid var(--border);padding-top:12px">{{ t('output_settings') }}</h4>
+        <output-editor
+          :model-value="ruleModal.data.output"
+          :t="t"
+          @pick-dir="(field) => openDirPicker(ruleModal.data.output[field] || env.default_output, (p) => ruleModal.data.output[field] = p)">
+        </output-editor>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" @click="ruleModal.open=false">{{ t('cancel') }}</button>
+        <button class="btn btn-primary" @click="saveRule">{{ t('save') }}</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Video Preview Modal -->
+  <div class="modal-backdrop" v-if="previewModal.open" @click.self="closeVideoPreview">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="modal-title">🎬 {{ t('video_preview_title') }} — {{ previewModal.job ? basename(previewModal.job.output) : '' }}</div>
+        <button class="btn btn-sm" @click="closeVideoPreview">{{ t('close') }}</button>
+      </div>
+      <div class="modal-body" v-if="previewModal.job">
+        <div class="video-player-wrap">
+          <video :src="previewModal.url" controls autoplay playsinline preload="metadata"></video>
+        </div>
+        <div class="spec-row" style="margin-top:12px">
+          <span class="spec-chip" v-if="previewModal.job.out_codec">{{ formatCodec(previewModal.job.out_codec) }}</span>
+          <span class="spec-chip" v-if="previewModal.job.out_width && previewModal.job.out_height">{{ previewModal.job.out_width }}×{{ previewModal.job.out_height }}</span>
+          <span class="spec-chip" v-if="previewModal.job.out_fps">{{ formatFps(previewModal.job.out_fps) }}</span>
+          <span class="spec-chip" v-if="previewModal.job.out_size">{{ formatBytes(previewModal.job.out_size) }}</span>
+        </div>
+        <div class="mono muted" style="margin-top:8px">{{ previewModal.job.output }}</div>
+        <div class="hint" style="margin-top:6px">💡 {{ t('video_preview_hint') }}</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div class="toast-stack">
+    <div class="toast" v-for="item in toasts" :key="item.id" :class="item.kind">{{ item.msg }}</div>
+  </div>
+
+</div>
+
+<script src="/static/vendor/vue.global.prod.js"></script>
+<script src="/static/i18n.js?v=1.4.0"></script>
+<script src="/static/app.js?v=1.4.0"></script>
+</body>
+</html>
